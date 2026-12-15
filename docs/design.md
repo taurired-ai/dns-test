@@ -2,6 +2,11 @@
 
 技术上为什么这样做，以及测过的结果，按日期倒序排列。改东西之前先看，别把已经证明行不通的方法再试一遍。
 
+## 2026-12-15
+
+- **周检把「这台 runner 连不上」和「DNSSEC 清单值和实测不符」记为 skip，不再开 issue（#186 第 3 条）**：12-14 21:07Z 的 `verify` 定时轮失败并自动开了 dns-test#2，两项都不表示解析器坏了：`mullvad` 的 DoH 在 runner 上解析不到可达地址（同一天 07:14Z 手动轮是绿的；本机能解析 `dns.mullvad.net` → 198.19.85.150、443 通，DoH 请求超时）；`360` 的 DNSSEC 清单写 `false`（本机 101.226.4.6 和东京都看不到 RRSIG），但 runner 的某些节点测出 `true`。两者都带地域/网络依赖，和 2026-11-11 的 CleanBrowsing 是同一类。
+  改法：`scripts/verify.mjs` 里连接失败（无地址、无 TCP 路由、超时、连接被关）先清掉缓存的地址/探测/会话，全新重试一次；仍不通记 `skip: … unreachable from this runner after a retry`。DNSSEC 实测和清单不符记 `skip: dnssec is … (list: …) — list pending update`。两种情况都不计入 `problem(s)`，退出码 0；响应不是 DNS 报文（如一次性的 429/502 错误页）重试一次后仍如此才算问题。`SKIP_DNSSEC` 里已知的节点差异保留自己的说明。清单值的修正走一次普通提交，不用每周检查开 issue；dns-test#2 按此结论关掉。本机实测：`node scripts/verify.mjs mullvad 360` 两条 skip、exit 0；全表在本机还有一条真实的 `dnspod` HTTP 429，仍按失败报出。
+
 ## 2026-12-14
 
 - **`#mineR` 是「你的设备实际在用的 DNS」这次查询的答案，不是页面自己画的（#185 第 2 条）**：按审视要求用 375×667、400 ms RTT / 400 kbps / 4× CPU 复现线上页，`#mineR` / `#mineE` 的 LCP 条目时刻和那次查询的完成时刻只差 35–70 ms（无节流 1.48–1.84 s 对 1.46–1.81 s；400 kbps 5.0–6.4 s 对 5.0–6.3 s）。拦住该请求、让卡片只显示失败文字时，LCP 留在标题（1.8–2.0 s）或首屏第一名的名字（5.1 s，另一个答案），不再有晚到的 `#mineR` / `#mineE` 条目。和 2026-11-23、12-03 记的是同一张卡：它等的是访客解析器的递归、TLS 和结果接口。

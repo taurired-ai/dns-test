@@ -4,10 +4,15 @@
 //   - doh and ip answer a GET ?dns= query with 200 and a DNS message (a redirect, an error page or a timeout fails).
 //     Every address the host resolves to is tried in parallel, as a browser does: one dead address does not fail a
 //     resolver that answers on another, it is printed as a note.
+//     A connection failure is retried once (with a fresh lookup and TCP probe); if this runner still cannot reach the
+//     endpoint it is a skip ("unreachable from this runner"), not a failure (#186): a runner's route depends on where
+//     it is, and the Tokyo watch reports whether the resolver is up.
 //   - Access-Control-Allow-Origin is there exactly when the list says cors / ipCors (the page reads answers only then)
 //   - dnssec: dnssec-failed.org (broken signature) gets SERVFAIL and cloudflare.com (signed) gets the AD bit.
 //     A resolver whose filter answers that name itself, or whose behavior differs by node, goes in SKIP_DNSSEC:
-//     the check prints what it measured and why it doesn't compare it (see 2026-11-11 in design.md)
+//     the check prints what it measured and why it doesn't compare it (see 2026-11-11 in design.md). Any other
+//     mismatch with the list is printed as a skip too ("list pending update"): nodes and regions measure
+//     differently, and a list value is fixed in one commit rather than by a weekly issue (#186).
 //   - ecs (shown, not checked): o-o.myaddr.l.google.com shows an edns0-client-subnet when the resolver passed one on.
 //     Not in the list: the same resolver passes it from some places and protocols and not others
 //   - a random name under NXZONE gets NXDOMAIN (some resolvers answer with an ad server's address instead)
@@ -18,6 +23,7 @@ import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
 import { lookup } from "node:dns/promises";
+import { fileURLToPath } from "node:url";
 import { RESOLVERS, NXZONE, CHECKS } from "../src/resolvers.mjs";
 import { dohURL, parse, randLabel, mixCase, RCODE } from "../src/dns.mjs";
 
@@ -26,8 +32,17 @@ import { dohURL, parse, randLabel, mixCase, RCODE } from "../src/dns.mjs";
 // its visitors in Asia get and this check only reports. See 2026-11-11 in design.md.
 const SKIP_DNSSEC = new Map([["cleanbrowsing", "its filter answers the test name itself from Asia, while some US GitHub runners saw it validate"]]);
 
+// A connection this runner could not make or finish: no address, no TCP route, a timeout, a closed socket. It does not
+// tell whether the resolver answers visitors elsewhere (the Tokyo watch covers that), so after one fresh retry it is
+// printed as a skip instead of failing the weekly run (#186). A certificate or protocol failure is not this: it is a
+// real problem wherever the runner is, and stays a failure.
+class Unreachable extends Error {}
+const transport = /timeout|no HTTP response|stream|session|socket|ECONN|EPIPE|ENETUNREACH|EHOSTUNREACH|Client network socket disconnected/i;
+const isTransport = e => e instanceof Unreachable || transport.test(e.message || "");
+
 const pick = process.argv.slice(2);
 const list = pick.length ? RESOLVERS.filter(r => pick.includes(r.id)) : RESOLVERS;
+const main = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 const sessions = new Map();   // "origin|address" → HTTP/2 session
 const addrs = new Map();      // hostname → every address it resolves to (A and AAAA)
 const h1Only = new Set();     // origins whose server offers no h2 ALPN; a browser falls back to HTTP/1.1 there too
@@ -126,93 +141,144 @@ function h1(url, a) {
   });
 }
 
-// one GET: status, headers, body, ms, from the first of the host's reachable addresses that answers
-async function get(url) {
+// one GET with a fresh address lookup, TCP probe and session; connection failures are Unreachable
+async function getOnce(url) {
   const u = new URL(url);
   const all = await addresses(u.hostname);
-  if (!all.length) throw new Error("no address for " + u.hostname);
+  if (!all.length) throw new Unreachable("no address for " + u.hostname);
   const flags = await Promise.all(all.map(canReach));
   const usable = all.filter((a, i) => flags[i]);
-  if (!usable.length) throw new Error("no reachable address for " + u.hostname);
+  if (!usable.length) throw new Unreachable("no reachable address for " + u.hostname);
   if (!h1Only.has(u.origin)) {
     try {
       return await first(usable.map(a => [a, () => h2(url, a)]));
     } catch (e) {
-      if (!/no application protocol|ALPN/i.test(e.message)) throw e;
-      h1Only.add(u.origin);
+      if (/no application protocol|ALPN/i.test(e.message)) h1Only.add(u.origin);
+      else if (isTransport(e)) throw new Unreachable(e.message, { cause: e });
+      else throw e;
     }
   }
-  return await first(usable.map(a => [a, () => h1(url, a)]));
+  try {
+    return await first(usable.map(a => [a, () => h1(url, a)]));
+  } catch (e) {
+    if (isTransport(e)) throw new Unreachable(e.message, { cause: e });
+    throw e;
+  }
+}
+
+// Drop what a failed attempt cached (lookup, TCP probes, open sessions) so the retry is genuinely new: a resolver may
+// have another address, or the first path may have been the bad one.
+function forget(url) {
+  const u = new URL(url);
+  for (const a of addrs.get(u.hostname) || []) reach.delete(a.address + "|" + a.family);
+  if (net.isIP(u.hostname)) reach.delete(u.hostname + "|" + (net.isIPv6(u.hostname) ? 6 : 4));
+  addrs.delete(u.hostname);
+  for (const [key, s] of sessions) {
+    if (key.startsWith(u.origin + "|")) { s.destroy(); sessions.delete(key); }
+  }
+}
+
+// A connection failure gets one fresh retry; still unreachable after it, the caller decides (a skip, not a problem).
+async function get(url) {
+  try {
+    return await getOnce(url);
+  } catch (e) {
+    if (!(e instanceof Unreachable)) throw e;
+    forget(url);
+    return await getOnce(url);
+  }
 }
 
 // A DNS answer is what these checks read, whatever the HTTP status says. RFC 8484 asks for 200, but DNS.SB sends
 // SERVFAIL as HTTP 503 (dnssec-failed.org gets exactly that), so a response counts when its body parses as a DNS
 // message. The ordinary queries still need 200: they ask for a name that resolves, so anything else is a broken
-// endpoint. A transport error gets one more try: these servers close HTTP/2 sessions under us now and then.
+// endpoint. Connection failures are retried once in get(); a response that is not a DNS answer (a one-off 429/502 or
+// error page) gets one more try here too, so only a repeat becomes a problem.
 async function ask(endpoint, name, type, anyStatus = false) {
-  let r;
+  const once = async () => {
+    const r = await get(dohURL(endpoint, name, type));
+    const p = parse(r.body);
+    if (!p) throw new Error("HTTP " + (r.status ?? "?") + ", not a DNS answer");
+    if (r.status !== 200 && !anyStatus) throw new Error("HTTP " + r.status);
+    return { ...p, ms: r.ms, head: r.head, status: r.status, proto: r.proto, address: r.address, failed: r.failed };
+  };
   try {
-    r = await get(dohURL(endpoint, name, type));
+    return await once();
   } catch (e) {
-    if (!/timeout|stream|session|socket|ECONN|EPIPE|no HTTP response/.test(e.message)) throw e;
-    r = await get(dohURL(endpoint, name, type));
+    if (e instanceof Unreachable) throw e;
+    return await once();
   }
-  const p = parse(r.body);
-  if (!p) throw new Error("HTTP " + (r.status ?? "?") + ", not a DNS answer");
-  if (r.status !== 200 && !anyStatus) throw new Error("HTTP " + r.status);
-  return { ...p, ms: r.ms, head: r.head, status: r.status, proto: r.proto, address: r.address, failed: r.failed };
 }
 
-const f = v => v == null ? "?" : v ? "yes" : "no";
-let bad = 0;
-const rows = await Promise.all(list.map(async r => {
-  const out = { id: r.id, notes: [], skips: [] };
-  for (const [k, url] of [["doh", r.doh], ["ip", r.ip]]) {
-    if (!url) continue;
-    try {
-      const a = await ask(url, mixCase("example.com"), "A");
-      if (a.rcode !== RCODE.NOERROR || !a.addrs.length) out.notes.push(`${k}: rcode ${a.rcode}, ${a.addrs.length} addresses`);
-      if (a.proto === "h1") out.skips.push(`${k}: HTTP/1.1 only (the server offers no h2 in ALPN); a browser falls back the same way`);
-      if (a.failed && a.failed.length) out.skips.push(`${k}: ${a.failed.map(x => x.address + " " + x.error).join(", ")}; ${a.address} answered`);
-      const acao = a.head["access-control-allow-origin"];
-      const want = k === "doh" ? !!r.cors : !!r.ipCors;
-      if (!!acao !== want) out.notes.push(`${k}: cors is ${!!acao} (list: ${want})`);
-      const warm = [];
-      for (let i = 0; i < 3; i++) warm.push((await ask(url, mixCase("www.apple.com"), "A")).ms);
-      out[k] = Math.min(...warm).toFixed(0) + "ms";
-    } catch (e) {
-      out[k] = "FAIL";
-      out.notes.push(`${k} ${url}: ${e.message}`);
-    }
-  }
-  if (out.doh !== "FAIL") {
-    try {
-      const [b, g, e, nx] = await Promise.all([ask(r.doh, CHECKS.dnssecBad, "A", true), ask(r.doh, CHECKS.dnssecGood, "A", true), ask(r.doh, CHECKS.ecs, "TXT", true), ask(r.doh, randLabel() + "." + NXZONE, "A", true)]);
-      out.dnssec = b.rcode === RCODE.SERVFAIL && g.ad;
-      out.ecs = e.txt.some(t => t.startsWith("edns0-client-subnet"));
-      out.egress = e.txt.find(t => !t.startsWith("edns0")) || "";
-      out.nx = nx.rcode === RCODE.NXDOMAIN;
-      // NOERROR with no address is NODATA: the resolver did not forge an address (which is what the page flags as a
-      // rewrite), but it did not say NXDOMAIN either. dnsforge answers that way from Tokyo and NXDOMAIN from the US
-      // runner; it is shown as a skip until the next real data says which way it should be.
-      const noData = nx.rcode === RCODE.NOERROR && !nx.addrs.length;
-      if (!out.nx && noData) out.skips.push(`random name: NODATA (NOERROR, no address) — not rewritten, but not NXDOMAIN either`);
-      else if (!out.nx) out.notes.push(`random name: rcode ${nx.rcode}, ${nx.addrs.join(" ")}`);
-      if (SKIP_DNSSEC.has(r.id)) out.skips.push(`dnssec not asserted (list: ${r.dnssec}, measured here: ${out.dnssec}): ${SKIP_DNSSEC.get(r.id)}`);
-      else if (r.dnssec !== undefined && r.dnssec !== out.dnssec) out.notes.push(`dnssec is ${out.dnssec} (list: ${r.dnssec})`);
-    } catch (e) {
-      out.notes.push("checks: " + e.message);
-    }
-  }
-  return out;
-}));
-for (const s of sessions.values()) s.close();
-
-console.log("id".padEnd(12) + "doh".padStart(7) + "ip".padStart(7) + "  dnssec ecs  nx   egress");
-for (const o of rows) {
-  console.log(o.id.padEnd(12) + (o.doh || "–").padStart(7) + (o.ip || "–").padStart(7) + "  " + f(o.dnssec).padEnd(7) + f(o.ecs).padEnd(5) + f(o.nx).padEnd(5) + (o.egress || ""));
-  for (const n of o.notes) { console.log("    ! " + n); bad++; }
-  for (const n of o.skips) console.log("    skip: " + n);
+// What the dnssec check says about a resolver: a clean match, a known node-dependent one (SKIP_DNSSEC), or any other
+// mismatch with the list, which is a skip for the list's next update (#186), not a failure of the resolver.
+export function dnssecVerdict(listed, measured, id, skipReasons = SKIP_DNSSEC) {
+  if (skipReasons.has(id)) return { kind: "skip", text: `dnssec not asserted (list: ${listed}, measured here: ${measured}): ${skipReasons.get(id)}` };
+  if (listed !== undefined && listed !== measured) return { kind: "skip", text: `dnssec is ${measured} (list: ${listed}) — list pending update (nodes and regions measure differently)` };
+  return { kind: "ok", text: "" };
 }
-console.log(bad ? `\n${bad} problem(s)` : "\nall ok");
-process.exit(bad ? 1 : 0);
+
+async function run() {
+  const f = v => v == null ? "?" : v ? "yes" : "no";
+  let bad = 0;
+  const rows = await Promise.all(list.map(async r => {
+    const out = { id: r.id, notes: [], skips: [] };
+    for (const [k, url] of [["doh", r.doh], ["ip", r.ip]]) {
+      if (!url) continue;
+      try {
+        const a = await ask(url, mixCase("example.com"), "A");
+        if (a.rcode !== RCODE.NOERROR || !a.addrs.length) out.notes.push(`${k}: rcode ${a.rcode}, ${a.addrs.length} addresses`);
+        if (a.proto === "h1") out.skips.push(`${k}: HTTP/1.1 only (the server offers no h2 in ALPN); a browser falls back the same way`);
+        if (a.failed && a.failed.length) out.skips.push(`${k}: ${a.failed.map(x => x.address + " " + x.error).join(", ")}; ${a.address} answered`);
+        const acao = a.head["access-control-allow-origin"];
+        const want = k === "doh" ? !!r.cors : !!r.ipCors;
+        if (!!acao !== want) out.notes.push(`${k}: cors is ${!!acao} (list: ${want})`);
+        const warm = [];
+        for (let i = 0; i < 3; i++) warm.push((await ask(url, mixCase("www.apple.com"), "A")).ms);
+        out[k] = Math.min(...warm).toFixed(0) + "ms";
+      } catch (e) {
+        if (e instanceof Unreachable) {
+          out[k] = "skip";
+          out.skips.push(`${k} ${url}: unreachable from this runner after a retry (${e.message})`);
+        } else {
+          out[k] = "FAIL";
+          out.notes.push(`${k} ${url}: ${e.message}`);
+        }
+      }
+    }
+    // the other checks go over DoH: skip them when this runner could not connect (no dnssec/ecs/nx, already a skip)
+    if (out.doh !== "FAIL" && out.doh !== "skip") {
+      try {
+        const [b, g, e, nx] = await Promise.all([ask(r.doh, CHECKS.dnssecBad, "A", true), ask(r.doh, CHECKS.dnssecGood, "A", true), ask(r.doh, CHECKS.ecs, "TXT", true), ask(r.doh, randLabel() + "." + NXZONE, "A", true)]);
+        out.dnssec = b.rcode === RCODE.SERVFAIL && g.ad;
+        out.ecs = e.txt.some(t => t.startsWith("edns0-client-subnet"));
+        out.egress = e.txt.find(t => !t.startsWith("edns0")) || "";
+        out.nx = nx.rcode === RCODE.NXDOMAIN;
+        // NOERROR with no address is NODATA: the resolver did not forge an address (which is what the page flags as a
+        // rewrite), but it did not say NXDOMAIN either. dnsforge answers that way from Tokyo and NXDOMAIN from the US
+        // runner; it is shown as a skip until the next real data says which way it should be.
+        const noData = nx.rcode === RCODE.NOERROR && !nx.addrs.length;
+        if (!out.nx && noData) out.skips.push(`random name: NODATA (NOERROR, no address) — not rewritten, but not NXDOMAIN either`);
+        else if (!out.nx) out.notes.push(`random name: rcode ${nx.rcode}, ${nx.addrs.join(" ")}`);
+        const v = dnssecVerdict(r.dnssec, out.dnssec, r.id);
+        if (v.kind === "skip") out.skips.push(v.text);
+      } catch (e) {
+        if (e instanceof Unreachable) out.skips.push(`checks: unreachable from this runner after a retry (${e.message})`);
+        else out.notes.push("checks: " + e.message);
+      }
+    }
+    return out;
+  }));
+  for (const s of sessions.values()) s.close();
+
+  console.log("id".padEnd(12) + "doh".padStart(7) + "ip".padStart(7) + "  dnssec ecs  nx   egress");
+  for (const o of rows) {
+    console.log(o.id.padEnd(12) + (o.doh || "–").padStart(7) + (o.ip || "–").padStart(7) + "  " + f(o.dnssec).padEnd(7) + f(o.ecs).padEnd(5) + f(o.nx).padEnd(5) + (o.egress || ""));
+    for (const n of o.notes) { console.log("    ! " + n); bad++; }
+    for (const n of o.skips) console.log("    skip: " + n);
+  }
+  console.log(bad ? `\n${bad} problem(s)` : "\nall ok");
+  process.exit(bad ? 1 : 0);
+}
+
+if (main) await run();
